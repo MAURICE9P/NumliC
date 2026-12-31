@@ -18,3 +18,8 @@ make build SRC=examples/hello_state.nmc OUT=hello_state
 - `compiler/numlic_cc.py` - lexer, parser, semantic checks, and LLVM IR emitter
 - `runtime/libnumlic_rt.c` - native runtime support
 - `examples/hello_state.nmc` - Numlic v1.9 example
+
+The current executable subset supports state declarations, nested fence/security/
+field blocks, `SHOW`, and `TRANS`. State transitions are compiled through an
+iterative dispatcher, so cyclic state machines do not recurse on the C stack.
+Other v1.9 statements are not yet implemented by the compiler.

@@ -4,6 +4,7 @@ ROOT
       SEC HelloAdmin PERM rwt
         FIELD Run
           SHOW "Hello, Numlic!"
+          SHOW "The compiler said: \"ready\""
           MOD greeting TO "ready"
           TRANS Done
         N!!

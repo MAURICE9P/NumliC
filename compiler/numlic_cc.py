@@ -116,6 +116,14 @@ class Parser:
         index = min(self.pos + offset, len(self.tokens) - 1)
         return self.tokens[index]
 
+    def consume_line(self, start):
+        end = self.pos + 1
+        while end < len(self.tokens) and self.tokens[end].kind != "EOF" and self.tokens[end].line == start.line:
+            end += 1
+        consumed = self.tokens[self.pos + 1:end]
+        self.pos = end
+        return consumed
+
     def accept_keyword(self, word):
         tok = self.current()
         if tok.kind == "KEYWORD" and tok.value == word:
@@ -242,9 +250,8 @@ class Parser:
                 self.pos += 2
 
             elif tok.kind == "KEYWORD" and tok.value == "SHOW":
-                arg = " ".join(t.value for t in self.tokens[self.pos + 1:self.pos + 3]).strip()
+                arg = " ".join(t.value for t in self.consume_line(tok)).strip()
                 block_stack[-1].children.append(ASTNode("NODE_SHOW_STMT", arg, tok.line))
-                self.pos += 2
 
             elif tok.kind == "KEYWORD" and tok.value == "SOCKET":
                 cur_perm = perm_stack[-1]
@@ -306,9 +313,9 @@ def llvm_escape(text):
         if 0x20 <= byte <= 0x7e and byte not in (ord('"'), ord('\\')):
             pieces.append(chr(byte))
         elif byte == ord('"'):
-            pieces.append(r'\"')
+            pieces.append(r'\22')
         elif byte == ord('\\'):
-            pieces.append(r'\\')
+            pieces.append(r'\5c')
         else:
             pieces.append(f"\\{byte:02x}")
     return "".join(pieces)
@@ -359,20 +366,27 @@ def emit_llvm_ir(root):
     ir.extend(string_globals)
     ir.append("")
 
+    show_register = 0
     for state in states:
         ir.append(f"define i32 @nmc_state_{state.name}(i32 %perm_mask) {{")
         ir.append("entry:")
         ir.append("  %fence = call i64 @nmc_fence_enter(i8* null, i32 %perm_mask)")
+        transitioned = False
         for node in flatten(state):
             if node.kind == "NODE_SHOW_STMT":
                 if len(node.args) == 2:
-                    ir.append(f'  %s{ids[state.name]} = bitcast [{int(node.args[1]) + 1} x i8]* {node.args[0]} to i8*')
-                    ir.append(f"  call void @nmc_show(i8* %s{ids[state.name]})")
+                    show_register += 1
+                    ir.append(f'  %show{show_register} = bitcast [{int(node.args[1]) + 1} x i8]* {node.args[0]} to i8*')
+                    ir.append(f"  call void @nmc_show(i8* %show{show_register})")
             elif node.kind == "NODE_TRANS_STMT" and node.name in ids:
                 ir.append(f"  call void @nmc_state_transition(i32 {ids[state.name]}, i32 {ids[node.name]})")
-                ir.append(f"  %next_{ids[node.name]} = call i32 @nmc_state_{node.name}(i32 %perm_mask)")
-        ir.append("  call void @nmc_fence_exit(i64 %fence)")
-        ir.append("  ret i32 0")
+                ir.append("  call void @nmc_fence_exit(i64 %fence)")
+                ir.append(f"  ret i32 {ids[node.name]}")
+                transitioned = True
+                break
+        if not transitioned:
+            ir.append("  call void @nmc_fence_exit(i64 %fence)")
+            ir.append("  ret i32 0")
         ir.append("}")
         ir.append("")
 
@@ -380,10 +394,30 @@ def emit_llvm_ir(root):
         "define i32 @main(i32 %argc, i8** %argv) {",
         "entry:",
         "  call void @nmc_rt_init(i32 %argc, i8** %argv)",
+        "  %state_ptr = alloca i32, align 4",
+        f"  store i32 {ids[states[0].name] if states else 0}, i32* %state_ptr, align 4",
+        "  br label %dispatch",
+        "",
+        "dispatch:",
+        "  %current_state = load i32, i32* %state_ptr, align 4",
+        "  switch i32 %current_state, label %halt [",
     ])
-    if states:
-        ir.append(f"  %rc = call i32 @nmc_state_{states[0].name}(i32 3)")
+    for state in states:
+        ir.append(f"    i32 {ids[state.name]}, label %invoke_{ids[state.name]}")
     ir.extend([
+        "  ]",
+        "",
+    ])
+    for state in states:
+        ir.extend([
+            f"invoke_{ids[state.name]}:",
+            f"  %next_{ids[state.name]} = call i32 @nmc_state_{state.name}(i32 3)",
+            f"  store i32 %next_{ids[state.name]}, i32* %state_ptr, align 4",
+            "  br label %dispatch",
+            "",
+        ])
+    ir.extend([
+        "halt:",
         "  call void @nmc_rt_shutdown(i32 0)",
         "  ret i32 0",
         "}",
@@ -423,6 +457,9 @@ ROOT
     assert not parser.diagnostics, parser.diagnostics
     ir = emit_llvm_ir(ast)
     assert "define i32 @nmc_state_Boot" in ir
+    assert "ret i32 2" in ir
+    assert "switch i32 %current_state" in ir
+    assert "call i32 @nmc_state_Halt" in ir
 
     readonly = '''
 ROOT

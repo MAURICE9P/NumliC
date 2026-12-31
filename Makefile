@@ -19,7 +19,9 @@ test:
 	rm -f build_rt.o
 	$(PYTHON) $(DRIVER) examples/hello_state.nmc
 	$(CC) $(CFLAGS) $(LL_OUT) $(RUNTIME) $(LDFLAGS) -o numlic_app
-	./numlic_app
+	./numlic_app > test_output.txt
+	printf 'Hello, Numlic!\nThe compiler said: "ready"\nDone\n' | cmp - test_output.txt
+	rm -f test_output.txt
 
 build:
 	$(PYTHON) $(DRIVER) $(SRC)
