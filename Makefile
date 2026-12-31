@@ -20,7 +20,7 @@ test:
 	$(PYTHON) $(DRIVER) examples/hello_state.nmc
 	$(CC) $(CFLAGS) $(LL_OUT) $(RUNTIME) $(LDFLAGS) -o numlic_app
 	./numlic_app > test_output.txt
-	printf 'Hello, Numlic!\nThe compiler said: "ready"\nDone\n' | cmp - test_output.txt
+	printf 'Hello, Numlic!\n42\nThe compiler said: "ready"\nDone\nHello, Numlic!\n42\n' | cmp - test_output.txt
 	rm -f test_output.txt
 
 build:

@@ -1,22 +1,28 @@
-ROOT
-  STATE Hello
-    !FENCE HelloFence
-      SEC HelloAdmin PERM rwt
-        FIELD Run
-          SHOW "Hello, Numlic!"
-          SHOW "The compiler said: \"ready\""
-          MOD greeting TO "ready"
-          TRANS Done
+ROOT STATE Hello {
+    MOD greeting TO "Hello, Numlic!"
+    MOD counter TO 40
+
+    !FENCE
+        SEC HelloAdmin rwt
+            FIELD Run
+                SHOW greeting
+                MOD counter TO counter + 2
+                SHOW counter
+                SHOW "The compiler said: \"ready\""
+                TRANS Hello TO Done
+            N!!
         N!!
-      N!!
     N!!
-  N!!
-  STATE Done
-    !FENCE DoneFence
-      SEC DoneAudit PERM r
-        FIELD Finish
-          SHOW "Done"
+}
+
+STATE Done {
+    !FENCE
+        SEC DoneAudit r
+            FIELD Finish
+                SHOW "Done"
+                SHOW Hello.greeting
+                SHOW Hello.counter
+            N!!
         N!!
-      N!!
     N!!
-  N!!
+}

@@ -140,6 +140,7 @@ class Parser:
         root = ASTNode("NODE_PROGRAM", self.filename)
         block_stack = [root]
         perm_stack = [3]
+        saw_root = False
 
         while self.current().kind != "EOF":
             tok = self.current()
@@ -153,18 +154,25 @@ class Parser:
                 self.pos = min(self.pos + 2, len(self.tokens) - 1)
 
             elif tok.kind == "KEYWORD" and tok.value == "ROOT":
+                if saw_root or self.states:
+                    self.error("E2008NC", "Program may declare ROOT only once", tok.line)
                 if len(block_stack) != 1:
-                    self.error("E4001NC", "ROOT must be outermost", tok.line)
+                    self.error("E2004NC", "ROOT must be outermost", tok.line)
+                saw_root = True
                 self.pos += 1
 
             elif tok.kind == "KEYWORD" and tok.value == "STATE":
+                if not saw_root:
+                    self.error("E2004NC", "STATE must follow ROOT", tok.line)
                 if block_stack[-1].kind != "NODE_PROGRAM":
                     self.error("E2004NC", "STATE must be declared directly inside ROOT", tok.line)
-                name = self.peek(1).value if self.peek(1).kind in ("IDENT", "KEYWORD") else ""
+                name = self.peek(1).value if self.peek(1).kind == "IDENT" else ""
                 if not name:
                     self.error("E4035NC", "STATE requires an identifier", tok.line)
                     self.pos += 1
                     continue
+                if self.peek(2).value != "{":
+                    self.error("E2006NC", "STATE declaration must open with '{'", tok.line)
                 if name in self.states:
                     self.error("E4017NC", f"Duplicate STATE '{name}'", tok.line)
                 node = ASTNode("NODE_STATE_DECL", name, tok.line)
@@ -177,81 +185,108 @@ class Parser:
             elif tok.kind == "FENCE":
                 if block_stack[-1].kind != "NODE_STATE_DECL":
                     self.error("E2003NC", "!FENCE must reside directly inside STATE", tok.line)
-                name = self.peek(1).value if self.peek(1).kind == "IDENT" else "Fence"
+                fence_header = self.consume_line(tok)
+                name = fence_header[0].value if fence_header and fence_header[0].kind == "IDENT" else "Fence"
                 node = ASTNode("NODE_FENCE_BLOCK", name, tok.line)
                 block_stack[-1].children.append(node)
                 block_stack.append(node)
                 perm_stack.append(perm_stack[-1])
-                self.pos += 2
 
             elif tok.kind == "KEYWORD" and tok.value == "SEC":
                 if block_stack[-1].kind != "NODE_FENCE_BLOCK":
                     self.error("E2002NC", "SEC must reside directly inside !FENCE", tok.line)
-                name = self.peek(1).value if self.peek(1).kind in ("IDENT", "KEYWORD") else ""
+                sec_header = self.consume_line(tok)
+                name = sec_header[0].value if sec_header and sec_header[0].kind == "IDENT" else ""
                 perm = "r"
-                if self.peek(2).kind == "KEYWORD" and self.peek(2).value == "PERM":
-                    perm = self.peek(3).value
-                elif self.peek(2).value in ("r", "rw", "rwt"):
-                    perm = self.peek(2).value
+                mask_index = 1
+                if len(sec_header) > 1 and sec_header[1].value == "PERM":
+                    mask_index = 2
+                if len(sec_header) > mask_index:
+                    perm = sec_header[mask_index].value
                 if perm not in ("r", "rw", "rwt"):
-                    self.error("E4031NC", f"Invalid permission mask '{perm}'", tok.line)
+                    self.error("E3006NC", f"Invalid permission mask '{perm}'", tok.line)
                     perm = "r"
                 node = ASTNode("NODE_SEC_BLOCK", name, tok.line, perm=perm)
                 block_stack[-1].children.append(node)
                 block_stack.append(node)
                 perm_stack.append({"r": 1, "rw": 2, "rwt": 3}[perm])
-                self.pos += 4 if self.peek(2).kind == "KEYWORD" and self.peek(2).value == "PERM" else 3
 
             elif tok.kind == "KEYWORD" and tok.value == "FIELD":
                 if block_stack[-1].kind != "NODE_SEC_BLOCK":
                     self.error("E2001NC", "FIELD must reside directly inside SEC", tok.line)
-                name = self.peek(1).value if self.peek(1).kind in ("IDENT", "KEYWORD") else ""
+                field_header = self.consume_line(tok)
+                name = field_header[0].value if field_header and field_header[0].kind == "IDENT" else ""
                 node = ASTNode("NODE_FIELD_BLOCK", name, tok.line)
                 block_stack[-1].children.append(node)
                 block_stack.append(node)
                 perm_stack.append(perm_stack[-1])
-                self.pos += 2
 
             elif tok.kind == "NBANG":
-                if len(block_stack) <= 1:
-                    # Numlic v1.9 examples also use N!! as a root/program
-                    # terminator. It is accepted outside nested state blocks.
-                    pass
+                if len(block_stack) <= 1 or block_stack[-1].kind not in (
+                    "NODE_FENCE_BLOCK", "NODE_SEC_BLOCK", "NODE_FIELD_BLOCK"
+                ):
+                    self.error("E2005NC", "N!! must close !FENCE, SEC, or FIELD", tok.line)
                 else:
                     block_stack.pop()
                     perm_stack.pop()
                 self.pos += 1
 
-            elif tok.kind == "RBRACE" or tok.kind == "DELIM" and tok.value == "}":
+            elif tok.kind == "DELIM" and tok.value == "}":
                 if len(block_stack) > 1 and block_stack[-1].kind == "NODE_STATE_DECL":
                     block_stack.pop()
                     perm_stack.pop()
+                else:
+                    self.error("E2005NC", "'}' can only close a STATE block", tok.line)
                 self.pos += 1
 
             elif tok.kind == "KEYWORD" and tok.value == "MOD":
-                cur_perm = perm_stack[-1]
-                target = self.peek(1).value
-                rhs = " ".join(t.value for t in self.tokens[self.pos + 3:self.pos + 6])
-                if cur_perm == 1:
-                    self.error("E4004NC", "MOD forbidden in read-only r block", tok.line)
-                elif cur_perm != 3:
-                    self.error("E4005NC", "MOD inside SEC requires rwt", tok.line)
-                if re.search(r"(?:/|//)\s*0(?:\b|$)", rhs):
-                    self.error("E4022NC", "Static division by zero", tok.line)
-                block_stack[-1].children.append(ASTNode("NODE_MOD_STMT", target, tok.line, args=[rhs]))
-                self.pos += 4
+                statement = self.consume_line(tok)
+                state = next((block for block in reversed(block_stack) if block.kind == "NODE_STATE_DECL"), None)
+                if state is None:
+                    self.error("E2009NC", "MOD must be inside a STATE", tok.line)
+                    continue
+                if (
+                    len(statement) >= 4
+                    and statement[0].kind == "IDENT"
+                    and statement[1].value == "."
+                    and statement[2].kind == "IDENT"
+                    and statement[3].value == "TO"
+                ):
+                    self.error("E3003NC", "Cross-state mutation is forbidden", tok.line)
+                    continue
+                if len(statement) < 3 or statement[0].kind != "IDENT" or statement[1].value != "TO":
+                    self.error("E2009NC", "Expected MOD identifier TO expression", tok.line)
+                    continue
+                inside_fence = any(block.kind == "NODE_FENCE_BLOCK" for block in block_stack)
+                sec = next((block for block in reversed(block_stack) if block.kind == "NODE_SEC_BLOCK"), None)
+                if sec is not None and sec.perm == "r":
+                    self.error("E3004NC", "MOD forbidden in read-only SEC", tok.line)
+                elif sec is not None and sec.perm != "rwt":
+                    self.error("E3001NC", "MOD inside SEC requires rwt permission", tok.line)
+                elif inside_fence and sec is None:
+                    self.error("E3001NC", "MOD inside !FENCE requires SEC rwt permission", tok.line)
+                rhs_tokens = statement[2:]
+                if not rhs_tokens:
+                    self.error("E2009NC", "MOD requires an expression", tok.line)
+                if re.search(r"(?:/|//)\s*0(?:\b|$)", " ".join(t.value for t in rhs_tokens)):
+                    self.error("E4001NC", "Division by zero in MOD expression", tok.line)
+                block_stack[-1].children.append(
+                    ASTNode("NODE_MOD_STMT", statement[0].value, tok.line, args=[t.value for t in rhs_tokens])
+                )
 
             elif tok.kind == "KEYWORD" and tok.value == "TRANS":
-                cur_perm = perm_stack[-1]
-                destination = self.peek(1).value
-                if cur_perm != 3:
-                    self.error("E4008NC", "TRANS requires rwt permission", tok.line)
+                statement = self.consume_line(tok)
+                state = next((block for block in reversed(block_stack) if block.kind == "NODE_STATE_DECL"), None)
+                destination = statement[-1].value if statement else ""
+                if state is None or not destination:
+                    self.error("E2009NC", "TRANS requires a target STATE", tok.line)
+                if perm_stack[-1] != 3:
+                    self.error("E3001NC", "TRANS requires rwt permission", tok.line)
                 block_stack[-1].children.append(ASTNode("NODE_TRANS_STMT", destination, tok.line))
-                self.pos += 2
 
             elif tok.kind == "KEYWORD" and tok.value == "SHOW":
-                arg = " ".join(t.value for t in self.consume_line(tok)).strip()
-                block_stack[-1].children.append(ASTNode("NODE_SHOW_STMT", arg, tok.line))
+                arguments = [t.value for t in self.consume_line(tok)]
+                block_stack[-1].children.append(ASTNode("NODE_SHOW_STMT", "", tok.line, args=arguments))
 
             elif tok.kind == "KEYWORD" and tok.value == "SOCKET":
                 cur_perm = perm_stack[-1]
@@ -290,10 +325,16 @@ class Parser:
                 self.pos += 1
 
         if len(block_stack) > 1:
-            self.error("E4002NC", f"Unclosed block(s) at EOF (depth={len(block_stack) - 1})")
+            unclosed = block_stack[-1]
+            if unclosed.kind == "NODE_STATE_DECL":
+                self.error("E2006NC", f"STATE '{unclosed.name}' is missing '}}'", unclosed.line)
+            else:
+                self.error("E2005NC", f"{unclosed.kind} is missing N!!", unclosed.line)
 
         for state in self.states.values():
             self.verify(state)
+        if not saw_root:
+            self.error("E2004NC", "Program must begin with ROOT")
         if not self.states:
             self.error("E2004NC", "Program has no STATE declaration")
         if sum(1 for child in root.children if child.kind == "NODE_STATE_DECL") == 0:
@@ -321,9 +362,178 @@ def llvm_escape(text):
     return "".join(pieces)
 
 
+def decode_string(token):
+    try:
+        return json.loads(token)
+    except json.JSONDecodeError as error:
+        raise NumlicCompilerError("E1005NC", "Invalid string escape sequence") from error
+
+
+def global_name(state_name, variable_name):
+    return f"@nmc.var.{state_name}.{variable_name}"
+
+
+def variable_reference(tokens, current_state):
+    if len(tokens) == 1 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tokens[0]):
+        return current_state, tokens[0]
+    if (
+        len(tokens) == 3
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tokens[0])
+        and tokens[1] == "."
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tokens[2])
+    ):
+        return tokens[0], tokens[2]
+    return None
+
+
+class IntegerExpression:
+    PRECEDENCE = {"+": 1, "-": 1, "*": 2, "//": 2, "%": 2}
+
+    def __init__(self, tokens, state_name, state_variables, emit, next_temp):
+        self.tokens = tokens
+        self.state_name = state_name
+        self.state_variables = state_variables
+        self.emit = emit
+        self.next_temp = next_temp
+        self.position = 0
+
+    def generate(self):
+        if not self.tokens:
+            raise NumlicCompilerError("E2009NC", "Expected an integer expression")
+        result = self.parse_binary(0)
+        if self.position != len(self.tokens):
+            raise NumlicCompilerError("E2009NC", f"Unexpected token '{self.tokens[self.position]}' in expression")
+        return result
+
+    def parse_binary(self, minimum_precedence):
+        left = self.parse_primary()
+        while self.position < len(self.tokens):
+            operator = self.tokens[self.position]
+            precedence = self.PRECEDENCE.get(operator, -1)
+            if precedence < minimum_precedence:
+                break
+            self.position += 1
+            right = self.parse_binary(precedence + 1)
+            result = self.next_temp()
+            if operator == "//":
+                self.emit(f"{result} = call i64 @nmc_int_div_floor(i64 {left}, i64 {right})")
+            elif operator == "%":
+                self.emit(f"{result} = call i64 @nmc_int_rem(i64 {left}, i64 {right})")
+            else:
+                instruction = {"+": "add", "-": "sub", "*": "mul"}[operator]
+                self.emit(f"{result} = {instruction} i64 {left}, {right}")
+            left = result
+        return left
+
+    def parse_primary(self):
+        if self.position >= len(self.tokens):
+            raise NumlicCompilerError("E2009NC", "Expected an integer expression")
+        token = self.tokens[self.position]
+        self.position += 1
+
+        if token in ("+", "-"):
+            value = self.parse_primary()
+            if token == "+":
+                return value
+            result = self.next_temp()
+            self.emit(f"{result} = sub i64 0, {value}")
+            return result
+
+        if token == "(":
+            value = self.parse_binary(0)
+            if self.position >= len(self.tokens) or self.tokens[self.position] != ")":
+                raise NumlicCompilerError("E2009NC", "Missing ')' in integer expression")
+            self.position += 1
+            return value
+
+        if re.fullmatch(r"\d(?:[\d_]*\d)?|\d", token):
+            return token.replace("_", "")
+
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token):
+            owner = self.state_name
+            variable = token
+            if self.position + 1 < len(self.tokens) and self.tokens[self.position] == ".":
+                owner = token
+                variable = self.tokens[self.position + 1]
+                self.position += 2
+            var_type = self.state_variables.get(owner, {}).get(variable)
+            if var_type is None:
+                raise NumlicCompilerError("E4010NC", f"Undefined variable '{owner}.{variable}'")
+            if var_type != "INT":
+                raise NumlicCompilerError("E4008NC", f"Variable '{owner}.{variable}' is not INT")
+            result = self.next_temp()
+            self.emit(f"{result} = load i64, i64* {global_name(owner, variable)}")
+            return result
+
+        raise NumlicCompilerError("E4008NC", f"Unsupported integer expression token '{token}'")
+
+
+def collect_state_variables(states):
+    assignments = {
+        state.name: [node for node in flatten(state) if node.kind == "NODE_MOD_STMT"]
+        for state in states
+    }
+    state_variables = {state.name: {} for state in states}
+    for state in states:
+        variables = state_variables[state.name]
+        for node in assignments[state.name]:
+            if len(node.args) == 1 and node.args[0].startswith('"'):
+                variables[node.name] = "TEXT"
+            elif variable_reference(node.args, state.name) is None:
+                variables.setdefault(node.name, "INT")
+
+    changed = True
+    while changed:
+        changed = False
+        for state in states:
+            variables = state_variables[state.name]
+            for node in assignments[state.name]:
+                reference = variable_reference(node.args, state.name)
+                if reference is None:
+                    continue
+                owner, source = reference
+                source_type = state_variables.get(owner, {}).get(source)
+                if source_type is not None and node.name not in variables:
+                    variables[node.name] = source_type
+                    changed = True
+
+    for state in states:
+        variables = state_variables[state.name]
+        for node in assignments[state.name]:
+            if not node.args:
+                raise NumlicCompilerError("E2009NC", "MOD requires a value", node.line)
+            if node.name not in variables:
+                variables[node.name] = "INT"
+            if len(node.args) == 1 and node.args[0].startswith('"'):
+                inferred = "TEXT"
+            elif (reference := variable_reference(node.args, state.name)) is not None:
+                owner, source = reference
+                inferred = state_variables.get(owner, {}).get(source, variables.get(source, "INT"))
+            else:
+                inferred = "INT"
+            if variables[node.name] != inferred:
+                raise NumlicCompilerError("E4008NC", f"Variable '{state.name}.{node.name}' changes type", node.line)
+    return state_variables
+
+
 def emit_llvm_ir(root):
     states = [node for node in root.children if node.kind == "NODE_STATE_DECL"]
     ids = {state.name: index + 1 for index, state in enumerate(states)}
+    state_variables = collect_state_variables(states)
+    string_pool = {}
+
+    def intern_string(text):
+        if text not in string_pool:
+            string_pool[text] = f"@.nmc.str.{len(string_pool) + 1}"
+        return string_pool[text]
+
+    for state in states:
+        for node in flatten(state):
+            if node.kind == "NODE_MOD_STMT" and node.args and node.args[0].startswith('"'):
+                intern_string(decode_string(node.args[0]))
+            elif node.kind == "NODE_SHOW_STMT" and len(node.args) == 1 and node.args[0].startswith('"'):
+                intern_string(decode_string(node.args[0]))
+
     ir = [
         '; ModuleID = "numlic_v1_9_compiled"',
         'source_filename = "main.nmc"',
@@ -339,45 +549,89 @@ def emit_llvm_ir(root):
         'declare i1 @nmc_sec_verify_cap(i8*, i32)',
         'declare void @nmc_state_transition(i32, i32)',
         'declare void @nmc_show(i8*)',
+        'declare void @nmc_show_i64(i64)',
+        'declare i64 @nmc_int_div_floor(i64, i64)',
+        'declare i64 @nmc_int_rem(i64, i64)',
         '',
     ]
 
-    string_globals = []
-    string_counter = 0
-    for state in states:
-        for node in state.children:
-            for show in flatten(node):
-                if show.kind == "NODE_SHOW_STMT":
-                    string_counter += 1
-                    text = show.name.strip()
-                    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
-                        try:
-                            text = json.loads(text)
-                        except json.JSONDecodeError:
-                            text = text[1:-1]
-                    llvm_text = llvm_escape(text)
-                    byte_len = len(text.encode("utf-8"))
-                    string_globals.append(
-                        f'@.nmc.str.{string_counter} = private unnamed_addr constant '
-                        f'[{byte_len + 1} x i8] c"{llvm_text}\\00", align 1'
-                    )
-                    show.args = [f"@.nmc.str.{string_counter}", str(byte_len)]
-
-    ir.extend(string_globals)
+    for state_name, variables in state_variables.items():
+        for variable_name, var_type in variables.items():
+            if var_type == "INT":
+                ir.append(f"{global_name(state_name, variable_name)} = internal global i64 0, align 8")
+            else:
+                ir.append(f"{global_name(state_name, variable_name)} = internal global i8* null, align 8")
+    for text, symbol in string_pool.items():
+        encoded = text.encode("utf-8")
+        escaped = llvm_escape(text)
+        ir.append(
+            f'{symbol} = private unnamed_addr constant [{len(encoded) + 1} x i8] '
+            f'c"{escaped}\\00", align 1'
+        )
     ir.append("")
 
-    show_register = 0
     for state in states:
         ir.append(f"define i32 @nmc_state_{state.name}(i32 %perm_mask) {{")
         ir.append("entry:")
         ir.append("  %fence = call i64 @nmc_fence_enter(i8* null, i32 %perm_mask)")
+        temp_counter = 0
+
+        def next_temp():
+            nonlocal temp_counter
+            temp_counter += 1
+            return f"%t{temp_counter}"
+
+        def emit(line):
+            ir.append("  " + line)
+
         transitioned = False
         for node in flatten(state):
+            if node.kind == "NODE_MOD_STMT":
+                var_type = state_variables[state.name][node.name]
+                target = global_name(state.name, node.name)
+                if var_type == "TEXT":
+                    if len(node.args) == 1 and node.args[0].startswith('"'):
+                        text = decode_string(node.args[0])
+                        symbol = intern_string(text)
+                        byte_len = len(text.encode("utf-8")) + 1
+                        emit(f"store i8* bitcast ([{byte_len} x i8]* {symbol} to i8*), i8** {target}")
+                    elif (reference := variable_reference(node.args, state.name)) is not None:
+                        owner, variable = reference
+                        if state_variables.get(owner, {}).get(variable) != "TEXT":
+                            raise NumlicCompilerError("E4008NC", f"Cannot assign non-TEXT value to '{node.name}'", node.line)
+                        value = next_temp()
+                        emit(f"{value} = load i8*, i8** {global_name(owner, variable)}")
+                        emit(f"store i8* {value}, i8** {target}")
+                    else:
+                        raise NumlicCompilerError("E4008NC", f"Unsupported TEXT value for '{node.name}'", node.line)
+                else:
+                    expression = IntegerExpression(node.args, state.name, state_variables, emit, next_temp)
+                    value = expression.generate()
+                    emit(f"store i64 {value}, i64* {target}")
             if node.kind == "NODE_SHOW_STMT":
-                if len(node.args) == 2:
-                    show_register += 1
-                    ir.append(f'  %show{show_register} = bitcast [{int(node.args[1]) + 1} x i8]* {node.args[0]} to i8*')
-                    ir.append(f"  call void @nmc_show(i8* %show{show_register})")
+                if len(node.args) == 1 and node.args[0].startswith('"'):
+                    text = decode_string(node.args[0])
+                    symbol = intern_string(text)
+                    byte_len = len(text.encode("utf-8")) + 1
+                    pointer = next_temp()
+                    emit(f"{pointer} = bitcast [{byte_len} x i8]* {symbol} to i8*")
+                    emit(f"call void @nmc_show(i8* {pointer})")
+                elif (reference := variable_reference(node.args, state.name)) is not None:
+                    owner, variable = reference
+                    var_type = state_variables.get(owner, {}).get(variable)
+                    if var_type is None:
+                        raise NumlicCompilerError("E4010NC", f"Undefined variable '{owner}.{variable}'", node.line)
+                    pointer = next_temp()
+                    if var_type == "TEXT":
+                        emit(f"{pointer} = load i8*, i8** {global_name(owner, variable)}")
+                        emit(f"call void @nmc_show(i8* {pointer})")
+                    else:
+                        emit(f"{pointer} = load i64, i64* {global_name(owner, variable)}")
+                        emit(f"call void @nmc_show_i64(i64 {pointer})")
+                else:
+                    expression = IntegerExpression(node.args, state.name, state_variables, emit, next_temp)
+                    value = expression.generate()
+                    emit(f"call void @nmc_show_i64(i64 {value})")
             elif node.kind == "NODE_TRANS_STMT" and node.name in ids:
                 ir.append(f"  call void @nmc_state_transition(i32 {ids[state.name]}, i32 {ids[node.name]})")
                 ir.append("  call void @nmc_fence_exit(i64 %fence)")
@@ -434,22 +688,30 @@ def flatten(node):
 
 def run_self_tests():
     valid = '''
-ROOT
-  STATE Boot
-    !FENCE BootFence
-      SEC BootAdmin PERM rwt
+ROOT STATE Boot {
+  MOD x TO 10
+  !FENCE
+      SEC BootAdmin rwt
         FIELD Run
-          MOD x TO 10
+          MOD x TO x + 1
+          SHOW x
           SOCKET "127.0.0.1"
           EQU "2*x + 4 = 10"
           FISH "state:Boot"
-          TRANS Halt
+          TRANS Boot TO Halt
         N!!
       N!!
     N!!
+}
+STATE Halt {
+  !FENCE
+    SEC Observer r
+      FIELD ReadBoot
+        SHOW Boot.x
+      N!!
+    N!!
   N!!
-  STATE Halt
-  N!!
+}
 '''
     tokens = lex(valid, "clean.nmc")
     parser = Parser("clean.nmc", tokens)
@@ -457,26 +719,46 @@ ROOT
     assert not parser.diagnostics, parser.diagnostics
     ir = emit_llvm_ir(ast)
     assert "define i32 @nmc_state_Boot" in ir
+    assert "@nmc.var.Boot.x = internal global i64 0" in ir
+    assert "load i64, i64* @nmc.var.Boot.x" in ir
+    assert "add i64" in ir
+    assert "call void @nmc_show_i64" in ir
     assert "ret i32 2" in ir
     assert "switch i32 %current_state" in ir
     assert "call i32 @nmc_state_Halt" in ir
 
     readonly = '''
-ROOT
-  STATE ReadOnly
-    !FENCE Fence
-      SEC Viewer PERM r
+ROOT STATE ReadOnly {
+    !FENCE
+      SEC Viewer r
         FIELD Inspect
           MOD status TO 1
         N!!
       N!!
     N!!
-  N!!
+}
 '''
     parser = Parser("readonly.nmc", lex(readonly, "readonly.nmc"))
     parser.parse()
-    assert any(code == "E4004NC" for code, _, _ in parser.diagnostics)
-    print("[PASS] Numlic v1.9 compiler self-tests")
+    assert any(code == "E3004NC" for code, _, _ in parser.diagnostics)
+
+    mismatched = 'ROOT STATE Bad { N!! }'
+    parser = Parser("mismatch.nmc", lex(mismatched, "mismatch.nmc"))
+    parser.parse()
+    assert any(code == "E2005NC" for code, _, _ in parser.diagnostics)
+
+    cross_state_write = '''
+ROOT STATE A {
+  MOD x TO 1
+}
+STATE B {
+  MOD A.x TO 2
+}
+'''
+    parser = Parser("cross-state.nmc", lex(cross_state_write, "cross-state.nmc"))
+    parser.parse()
+    assert any(code == "E3003NC" for code, _, _ in parser.diagnostics)
+    print("[PASS] Numlic brace syntax and state-variable self-tests")
 
 
 def main(argv):
@@ -492,8 +774,13 @@ def main(argv):
         for code, message, line in parser.diagnostics:
             print(f"[{code}] Line {line}: {message}", file=sys.stderr)
         return 1
+    try:
+        ir = emit_llvm_ir(ast)
+    except NumlicCompilerError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     output = src.with_suffix(".ll")
-    output.write_text(emit_llvm_ir(ast), encoding="utf-8")
+    output.write_text(ir, encoding="utf-8")
     print(f"[OK] Compiled {src} -> {output}")
     return 0
 

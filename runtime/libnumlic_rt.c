@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <limits.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +68,29 @@ void nmc_show(const char* text) {
     if (text) {
         puts(text);
     }
+}
+
+void nmc_show_i64(int64_t value) {
+    printf("%" PRId64 "\n", value);
+}
+
+int64_t nmc_int_div_floor(int64_t numerator, int64_t denominator) {
+    if (denominator == 0) nmc_rt_panic("Integer division by zero", 4001);
+    if (numerator == INT64_MIN && denominator == -1) {
+        nmc_rt_panic("Integer division overflow", 5011);
+    }
+    int64_t quotient = numerator / denominator;
+    int64_t remainder = numerator % denominator;
+    if (remainder != 0 && ((remainder < 0) != (denominator < 0))) {
+        quotient -= 1;
+    }
+    return quotient;
+}
+
+int64_t nmc_int_rem(int64_t numerator, int64_t denominator) {
+    if (denominator == 0) nmc_rt_panic("Integer remainder by zero", 4001);
+    if (numerator == INT64_MIN && denominator == -1) return 0;
+    return numerator % denominator;
 }
 
 static int64_t gcd_i64(int64_t a, int64_t b) {
