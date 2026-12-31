@@ -1,5 +1,7 @@
 # Numlic
 
+![Numlic language logo](assets/numlic-logo.jpg)
+
 Numlic is a deterministic, state-machine-oriented programming language with a strict
 `ROOT > STATE > !FENCE > SEC > FIELD` containment model and LLVM 18+ compilation.
 
