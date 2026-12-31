@@ -1,0 +1,21 @@
+ROOT
+  STATE Hello
+    !FENCE HelloFence
+      SEC HelloAdmin PERM rwt
+        FIELD Run
+          SHOW "Hello, Numlic!"
+          MOD greeting TO "ready"
+          TRANS Done
+        N!!
+      N!!
+    N!!
+  N!!
+  STATE Done
+    !FENCE DoneFence
+      SEC DoneAudit PERM r
+        FIELD Finish
+          SHOW "Done"
+        N!!
+      N!!
+    N!!
+  N!!
