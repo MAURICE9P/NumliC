@@ -1,0 +1,34 @@
+ROOT STATE Builtins {
+    INT count TO 5
+    FLOAT ratio TO 3.25
+    TEXT label TO "ready"
+    FIX Pi TO 3.14159
+    SET answer TO -7 \ 3
+    SET answer TO answer + 1
+
+    !FENCE
+        SEC BuiltinOps rwt
+            FIELD Run
+                SWITCH count
+                    CASE 4
+                        SHOW "wrong"
+                    CASE 5
+                        SHOW ABS(-7) + MIN(3, 4) * MAX(1, 2)
+                    DEFAULT
+                        SHOW "default"
+                END
+                SWITCH 9
+                    CASE 0
+                        SHOW "wrong"
+                    DEFAULT
+                        SHOW "fallback"
+                END
+                SHOW answer
+                SHOW ratio
+                SHOW Pi
+                SHOW label
+                SHOW HASH SHA256 "Numlic"
+            N!!
+        N!!
+    N!!
+}

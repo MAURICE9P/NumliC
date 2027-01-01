@@ -1,0 +1,7 @@
+IMPORT C "math.h"
+IMPORT C LIB "m"
+IMPORT C FUNCTION sqrt FLOAT RETURNS FLOAT
+
+ROOT STATE Math {
+    SHOW sqrt(81.0)
+}

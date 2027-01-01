@@ -2,6 +2,9 @@
 import re
 import sys
 import json
+import hashlib
+import urllib.request
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
@@ -36,15 +39,17 @@ KEYWORDS = {
     "ROOT", "STATE", "FIELD", "MOD", "TRANS", "TO", "FROM", "LOGIC", "LOG",
     "FENCE", "!FENCE", "SEC", "FETCH", "FISH", "EQU", "CALC", "PARSE",
     "FORMAT", "SEND", "SERVE", "QUERY", "HASH", "SHOW", "ASK", "READ",
-    "WRITE", "WAIT", "CONVERT", "SORT", "GROUP", "MERGE", "SET", "CONST",
+    "WRITE", "WAIT", "CONVERT", "SORT", "GROUP", "MERGE", "SET", "FIX",
     "IF", "ELIF", "ELSE", "FOR", "EACH", "IN", "WHILE", "REPEAT", "TIMES",
     "MATCH", "CASE", "DEFAULT", "STOP", "SKIP", "RETURN", "END", "INTO",
     "WITH", "WHERE", "BY", "ON", "PORT", "INT", "FLOAT", "DEC", "TEXT",
     "BOOL", "LIST", "MAP", "TABLE", "AS", "TRUE", "FALSE", "NONE", "SWITCH",
     "SOCKET", "PERM", "r", "rw", "rwt", "AND", "OR", "NOT", "DIV",
+    "C", "LIB", "HEADER", "FUNCTION", "RETURNS", "GET", "AS", "IMPORT",
+    "ASSET", "SHA256",
 }
 
-REMOVED = {"IMPORT", "BYTE", "ASIN", "ACOS", "ATAN", "ENDFENCE"}
+REMOVED = {"BYTE", "ASIN", "ACOS", "ATAN", "ENDFENCE", "CONST"}
 
 TOKEN_RE = re.compile(
     r"""
@@ -52,6 +57,7 @@ TOKEN_RE = re.compile(
   | (?P<NBANG>N!!)
   | (?P<FENCE>!FENCE\b)
   | (?P<FLOORDIV>//)
+  | (?P<INTDIV>\\)
   | (?P<ARROW>->)
   | (?P<EQ>==)
   | (?P<NEQ>!=)
@@ -144,6 +150,69 @@ class Parser:
 
         while self.current().kind != "EOF":
             tok = self.current()
+
+            if tok.kind == "KEYWORD" and tok.value == "IMPORT":
+                statement = self.consume_line(tok)
+                if block_stack[-1].kind != "NODE_PROGRAM":
+                    self.error("E2004NC", "IMPORT declarations must be at program scope", tok.line)
+                    continue
+                if (
+                    len(statement) in (4, 6)
+                    and statement[0].value == "ASSET"
+                    and statement[1].kind == "STRING"
+                    and statement[2].value == "AS"
+                    and statement[3].kind == "IDENT"
+                    and (
+                        len(statement) == 4
+                        or statement[4].value == "SHA256" and statement[5].kind == "STRING"
+                    )
+                ):
+                    digest = statement[5].value[1:-1] if len(statement) == 6 else ""
+                    if digest and not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+                        self.error("E2009NC", "SHA256 must be a 64-digit hexadecimal digest", tok.line)
+                    else:
+                        root.children.append(
+                            ASTNode("NODE_ASSET_IMPORT", statement[3].value, tok.line,
+                                    args=[statement[1].value, digest])
+                        )
+                elif len(statement) == 2 and statement[0].value == "C" and statement[1].kind == "STRING":
+                    root.children.append(ASTNode("NODE_C_HEADER", "", tok.line, args=[statement[1].value]))
+                elif (
+                    len(statement) == 3
+                    and statement[0].value == "C"
+                    and statement[1].value == "LIB"
+                    and statement[2].kind == "STRING"
+                ):
+                    library = statement[2].value[1:-1]
+                    if not re.fullmatch(r"[A-Za-z0-9_+-]+", library):
+                        self.error("E2009NC", "C library name must contain only letters, digits, _, +, or -", tok.line)
+                    else:
+                        root.children.append(ASTNode("NODE_C_LIBRARY", library, tok.line))
+                elif (
+                    len(statement) == 5
+                    and statement[0].value == "C"
+                    and statement[1].value == "FUNCTION"
+                    and statement[2].kind == "IDENT"
+                    and statement[3].value in ("INT", "FLOAT", "ASSET")
+                    and statement[4].value == "RETURNS"
+                ):
+                    self.error("E2009NC", "C function import requires a return type", tok.line)
+                elif (
+                    len(statement) == 6
+                    and statement[0].value == "C"
+                    and statement[1].value == "FUNCTION"
+                    and statement[2].kind == "IDENT"
+                    and statement[3].value in ("INT", "FLOAT", "ASSET")
+                    and statement[4].value == "RETURNS"
+                    and statement[5].value in ("INT", "FLOAT")
+                ):
+                    root.children.append(
+                        ASTNode("NODE_C_FUNCTION", statement[2].value, tok.line,
+                                args=[statement[3].value, statement[5].value])
+                    )
+                else:
+                    self.error("E2009NC", 'Expected IMPORT C "header.h", IMPORT C LIB "name", or IMPORT C FUNCTION name TYPE RETURNS TYPE', tok.line)
+                continue
 
             if tok.kind == "KEYWORD" and tok.value == "FETCH":
                 path = self.peek(1).value.strip('"') if self.peek(1).kind == "STRING" else ""
@@ -268,10 +337,48 @@ class Parser:
                 rhs_tokens = statement[2:]
                 if not rhs_tokens:
                     self.error("E2009NC", "MOD requires an expression", tok.line)
-                if re.search(r"(?:/|//)\s*0(?:\b|$)", " ".join(t.value for t in rhs_tokens)):
+                if re.search(r"(?:/|//|\\)\s*0(?:\b|$)", " ".join(t.value for t in rhs_tokens)):
                     self.error("E4001NC", "Division by zero in MOD expression", tok.line)
                 block_stack[-1].children.append(
                     ASTNode("NODE_MOD_STMT", statement[0].value, tok.line, args=[t.value for t in rhs_tokens])
+                )
+
+            elif tok.kind == "KEYWORD" and tok.value in ("FIX", "SET"):
+                statement = self.consume_line(tok)
+                if len(statement) < 3 or statement[0].kind != "IDENT" or statement[1].value != "TO":
+                    self.error("E2009NC", f"Expected {tok.value} identifier TO expression", tok.line)
+                    continue
+                if tok.value == "FIX":
+                    if len(statement) != 3 or statement[2].kind not in ("INT", "DEC", "SCI", "STRING"):
+                        self.error("E2009NC", "FIX requires one literal constant value", tok.line)
+                        continue
+                    block_stack[-1].children.append(
+                        ASTNode("NODE_FIX_STMT", statement[0].value, tok.line, args=[statement[2].value])
+                    )
+                else:
+                    if perm_stack[-1] == 1:
+                        self.error("E3004NC", "SET forbidden in read-only SEC", tok.line)
+                    block_stack[-1].children.append(
+                        ASTNode("NODE_SET_STMT", statement[0].value, tok.line, args=[t.value for t in statement[2:]])
+                    )
+
+            elif tok.kind == "KEYWORD" and tok.value in ("INT", "FLOAT", "TEXT"):
+                statement = self.consume_line(tok)
+                state = next((block for block in reversed(block_stack) if block.kind == "NODE_STATE_DECL"), None)
+                if state is None or block_stack[-1] != state:
+                    self.error("E2009NC", f"{tok.value} declaration must be directly inside STATE", tok.line)
+                    continue
+                if (
+                    len(statement) < 3
+                    or statement[0].kind != "IDENT"
+                    or statement[1].value != "TO"
+                    or statement[2].kind not in ("INT", "DEC", "SCI", "STRING")
+                    or len(statement) != 3
+                ):
+                    self.error("E2009NC", f"Expected {tok.value} name TO literal", tok.line)
+                    continue
+                block_stack[-1].children.append(
+                    ASTNode("NODE_TYPED_DECL", statement[0].value, tok.line, args=[tok.value, statement[2].value])
                 )
 
             elif tok.kind == "KEYWORD" and tok.value == "TRANS":
@@ -288,30 +395,73 @@ class Parser:
                 arguments = [t.value for t in self.consume_line(tok)]
                 block_stack[-1].children.append(ASTNode("NODE_SHOW_STMT", "", tok.line, args=arguments))
 
+            elif tok.kind == "KEYWORD" and tok.value == "HASH":
+                arguments = [t.value for t in self.consume_line(tok)]
+                if len(arguments) != 2 or arguments[0] != "SHA256":
+                    self.error("E2009NC", 'Expected HASH SHA256 "text"', tok.line)
+                elif not arguments[1].startswith('"'):
+                    self.error("E2009NC", "SHA256 accepts a TEXT literal", tok.line)
+                else:
+                    block_stack[-1].children.append(ASTNode("NODE_HASH_STMT", "", tok.line, args=arguments))
+
             elif tok.kind == "KEYWORD" and tok.value == "SOCKET":
                 cur_perm = perm_stack[-1]
                 if cur_perm == 1:
                     self.error("E3007NC", "SOCKET prohibited inside read-only r block", tok.line)
-                endpoint = self.peek(1).value
-                block_stack[-1].children.append(ASTNode("NODE_SOCKET_STMT", endpoint, tok.line))
-                self.pos += 2
+                statement = self.consume_line(tok)
+                if len(statement) != 2 or statement[0].value != "GET" or statement[1].kind != "STRING":
+                    self.error("E2009NC", 'Expected SOCKET GET "https://..."', tok.line)
+                    continue
+                endpoint = statement[1].value
+                if not endpoint.startswith('"https://') and not endpoint.startswith('"http://'):
+                    self.error("E4030NC", "SOCKET GET URL must use HTTPS or HTTP", tok.line)
+                    continue
+                block_stack[-1].children.append(ASTNode("NODE_SOCKET_STMT", "", tok.line, args=[endpoint]))
 
             elif tok.kind == "KEYWORD" and tok.value == "SWITCH":
-                target = self.peek(1).value
-                node = ASTNode("NODE_SWITCH_STMT", target, tok.line)
+                expression = [t.value for t in self.consume_line(tok)]
+                if not expression:
+                    self.error("E2009NC", "SWITCH requires an expression", tok.line)
+                node = ASTNode("NODE_SWITCH_STMT", "", tok.line, args=expression)
                 block_stack[-1].children.append(node)
                 block_stack.append(node)
                 perm_stack.append(perm_stack[-1])
-                self.pos += 2
 
             elif tok.kind == "KEYWORD" and tok.value in ("CASE", "DEFAULT"):
-                if block_stack[-1].kind == "NODE_SWITCH_STMT":
-                    arm = self.peek(1).value if tok.value == "CASE" else "default"
-                    block_stack[-1].children.append(ASTNode("NODE_" + tok.value + "_ARM", arm, tok.line))
-                    self.pos += 2 if tok.value == "CASE" else 1
-                else:
+                statement = self.consume_line(tok)
+                if block_stack[-1].kind in ("NODE_CASE_ARM", "NODE_DEFAULT_ARM"):
+                    block_stack.pop()
+                    perm_stack.pop()
+                if block_stack[-1].kind != "NODE_SWITCH_STMT":
                     self.error("E2009NC", "CASE or DEFAULT outside SWITCH", tok.line)
-                    self.pos += 1
+                    continue
+                switch = block_stack[-1]
+                arm_kind = "NODE_" + tok.value + "_ARM"
+                if tok.value == "DEFAULT":
+                    if statement or any(child.kind == "NODE_DEFAULT_ARM" for child in switch.children):
+                        self.error("E2009NC", "DEFAULT appears more than once or has a value", tok.line)
+                        continue
+                elif not (
+                    len(statement) == 1 and statement[0].kind in ("INT", "IDENT")
+                    or len(statement) == 2 and statement[0].value == "-" and statement[1].kind == "INT"
+                ):
+                    self.error("E2009NC", "CASE requires an integer literal or FIX constant", tok.line)
+                    continue
+                arm = ASTNode(arm_kind, "", tok.line, args=[t.value for t in statement])
+                switch.children.append(arm)
+                block_stack.append(arm)
+                perm_stack.append(perm_stack[-1])
+
+            elif tok.kind == "KEYWORD" and tok.value == "END":
+                if block_stack[-1].kind in ("NODE_CASE_ARM", "NODE_DEFAULT_ARM"):
+                    block_stack.pop()
+                    perm_stack.pop()
+                if block_stack[-1].kind == "NODE_SWITCH_STMT":
+                    block_stack.pop()
+                    perm_stack.pop()
+                else:
+                    self.error("E2007NC", "END must close SWITCH", tok.line)
+                self.pos += 1
 
             elif tok.kind == "KEYWORD" and tok.value in ("EQU", "FISH"):
                 arg = self.peek(1).value.strip('"')
@@ -328,6 +478,8 @@ class Parser:
             unclosed = block_stack[-1]
             if unclosed.kind == "NODE_STATE_DECL":
                 self.error("E2006NC", f"STATE '{unclosed.name}' is missing '}}'", unclosed.line)
+            elif unclosed.kind in ("NODE_SWITCH_STMT", "NODE_CASE_ARM", "NODE_DEFAULT_ARM"):
+                self.error("E2007NC", "SWITCH is missing END", unclosed.line)
             else:
                 self.error("E2005NC", f"{unclosed.kind} is missing N!!", unclosed.line)
 
@@ -362,6 +514,65 @@ def llvm_escape(text):
     return "".join(pieces)
 
 
+def llvm_escape_bytes(data):
+    pieces = []
+    for byte in data:
+        if 0x20 <= byte <= 0x7e and byte not in (ord('"'), ord('\\')):
+            pieces.append(chr(byte))
+        elif byte == ord('"'):
+            pieces.append(r'\22')
+        elif byte == ord('\\'):
+            pieces.append(r'\5c')
+        else:
+            pieces.append(f"\\{byte:02x}")
+    return "".join(pieces)
+
+
+class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme != "https":
+            raise NumlicCompilerError("E4030NC", "Asset redirects must remain HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def load_asset_imports(root):
+    assets = {}
+    source_dir = Path(root.name).resolve().parent
+    for node in root.children:
+        if node.kind != "NODE_ASSET_IMPORT":
+            continue
+        if node.name in assets:
+            raise NumlicCompilerError("E3005NC", f"Asset '{node.name}' is imported more than once", node.line)
+        location = decode_string(node.args[0])
+        digest = node.args[1].lower()
+        parsed = urlparse(location)
+        if parsed.scheme:
+            if parsed.scheme != "https":
+                raise NumlicCompilerError("E4030NC", "Remote assets must use HTTPS", node.line)
+            if not digest:
+                raise NumlicCompilerError("E4030NC", "Remote assets require a SHA256 pin", node.line)
+            request = urllib.request.Request(location, headers={"User-Agent": "Numlic-compiler/1"})
+            opener = urllib.request.build_opener(HttpsOnlyRedirect())
+            try:
+                with opener.open(request, timeout=20) as response:
+                    data = response.read(16 * 1024 * 1024 + 1)
+            except (OSError, urllib.error.URLError) as error:
+                raise NumlicCompilerError("E4030NC", f"Unable to fetch asset: {error}", node.line) from error
+        else:
+            asset_path = (source_dir / location).resolve()
+            try:
+                data = asset_path.read_bytes()
+            except OSError as error:
+                raise NumlicCompilerError("E4030NC", f"Unable to read asset '{location}': {error}", node.line) from error
+        if len(data) > 16 * 1024 * 1024:
+            raise NumlicCompilerError("E4030NC", "Assets are limited to 16 MiB", node.line)
+        actual_digest = hashlib.sha256(data).hexdigest()
+        if digest and digest != actual_digest:
+            raise NumlicCompilerError("E4030NC", f"SHA256 mismatch for asset '{node.name}'", node.line)
+        assets[node.name] = data
+    return assets
+
+
 def decode_string(token):
     try:
         return json.loads(token)
@@ -371,6 +582,10 @@ def decode_string(token):
 
 def global_name(state_name, variable_name):
     return f"@nmc.var.{state_name}.{variable_name}"
+
+
+def constant_name(variable_name):
+    return f"@nmc.fix.{variable_name}"
 
 
 def variable_reference(tokens, current_state):
@@ -386,13 +601,96 @@ def variable_reference(tokens, current_state):
     return None
 
 
-class IntegerExpression:
-    PRECEDENCE = {"+": 1, "-": 1, "*": 2, "//": 2, "%": 2}
+def local_slot(state_name, variable_name):
+    return f"%local_{state_name}_{variable_name}"
 
-    def __init__(self, tokens, state_name, state_variables, emit, next_temp):
+
+def literal_type(token):
+    if token.startswith('"'):
+        return "TEXT"
+    if re.fullmatch(r"\d+(?:\.\d+)?[eE][+-]?\d+|\d+\.\d+", token):
+        return "FLOAT"
+    if re.fullmatch(r"\d[\d_]*", token):
+        return "INT"
+    return None
+
+
+def collect_fixed_constants(states):
+    constants = {}
+    for state in states:
+        for node in flatten(state):
+            if node.kind != "NODE_FIX_STMT":
+                continue
+            if node.name in constants:
+                raise NumlicCompilerError("E3005NC", f"FIX '{node.name}' is already defined", node.line)
+            kind = literal_type(node.args[0])
+            if kind is None:
+                raise NumlicCompilerError("E2009NC", f"FIX '{node.name}' requires a literal", node.line)
+            constants[node.name] = {"type": kind, "value": node.args[0], "line": node.line}
+    return constants
+
+
+def collect_local_variables(states, state_variables, constants):
+    local_variables = {}
+    for state in states:
+        assignments = [node for node in flatten(state) if node.kind == "NODE_SET_STMT"]
+        variables = {}
+        for node in assignments:
+            if node.name in constants:
+                raise NumlicCompilerError("E3005NC", f"FIX '{node.name}' cannot be reassigned with SET", node.line)
+            if node.name in state_variables[state.name]:
+                raise NumlicCompilerError("E4008NC", f"SET '{node.name}' conflicts with a state variable", node.line)
+            if len(node.args) == 1 and literal_type(node.args[0]) is not None:
+                variables[node.name] = literal_type(node.args[0])
+            else:
+                variables.setdefault(node.name, "INT")
+        for node in assignments:
+            if len(node.args) == 1:
+                reference = variable_reference(node.args, state.name)
+                if reference is not None:
+                    owner, variable = reference
+                    source_type = variables.get(variable) if owner == state.name else state_variables.get(owner, {}).get(variable)
+                    if source_type is None and owner not in (state.name,):
+                        source_type = state_variables.get(owner, {}).get(variable)
+                    if source_type is None:
+                        source_type = constants.get(variable, {}).get("type")
+                    if source_type is not None and variables[node.name] != source_type:
+                        if node.name not in variables or variables[node.name] == "INT":
+                            variables[node.name] = source_type
+                        else:
+                            raise NumlicCompilerError("E4008NC", f"SET '{node.name}' changes type", node.line)
+            inferred = "INT"
+            if len(node.args) == 1 and literal_type(node.args[0]) is not None:
+                inferred = literal_type(node.args[0])
+            elif len(node.args) == 1:
+                reference = variable_reference(node.args, state.name)
+                if reference is not None:
+                    owner, variable = reference
+                    inferred = (
+                        variables.get(variable)
+                        if owner == state.name
+                        else state_variables.get(owner, {}).get(variable)
+                    ) or constants.get(variable, {}).get("type", "INT")
+            if variables[node.name] != inferred:
+                raise NumlicCompilerError("E4008NC", f"SET '{node.name}' changes type", node.line)
+        local_variables[state.name] = variables
+    return local_variables
+
+
+class IntegerExpression:
+    PRECEDENCE = {"+": 1, "-": 1, "*": 2, "//": 2, "\\": 2, "%": 2}
+
+    def __init__(
+        self, tokens, state_name, state_variables, emit, next_temp,
+        local_variables=None, constants=None, external_functions=None, assets=None
+    ):
         self.tokens = tokens
         self.state_name = state_name
         self.state_variables = state_variables
+        self.local_variables = local_variables or {}
+        self.constants = constants or {}
+        self.external_functions = external_functions or {}
+        self.assets = assets or {}
         self.emit = emit
         self.next_temp = next_temp
         self.position = 0
@@ -415,7 +713,7 @@ class IntegerExpression:
             self.position += 1
             right = self.parse_binary(precedence + 1)
             result = self.next_temp()
-            if operator == "//":
+            if operator in ("//", "\\"):
                 self.emit(f"{result} = call i64 @nmc_int_div_floor(i64 {left}, i64 {right})")
             elif operator == "%":
                 self.emit(f"{result} = call i64 @nmc_int_rem(i64 {left}, i64 {right})")
@@ -450,6 +748,48 @@ class IntegerExpression:
             return token.replace("_", "")
 
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token):
+            if self.position < len(self.tokens) and self.tokens[self.position] == "(":
+                self.position += 1
+                if token == "ASSET_SIZE":
+                    if self.position >= len(self.tokens):
+                        raise NumlicCompilerError("E2009NC", "ASSET_SIZE requires an asset name")
+                    asset_name = self.tokens[self.position]
+                    self.position += 1
+                    if self.position >= len(self.tokens) or self.tokens[self.position] != ")":
+                        raise NumlicCompilerError("E2009NC", "ASSET_SIZE accepts one asset name")
+                    self.position += 1
+                    if asset_name not in self.assets:
+                        raise NumlicCompilerError("E4010NC", f"Unknown asset '{asset_name}'")
+                    return str(len(self.assets[asset_name]))
+                arguments = [self.parse_binary(0)]
+                if self.position < len(self.tokens) and self.tokens[self.position] == ",":
+                    self.position += 1
+                    arguments.append(self.parse_binary(0))
+                if self.position >= len(self.tokens) or self.tokens[self.position] != ")":
+                    raise NumlicCompilerError("E2009NC", f"Malformed call to built-in '{token}'")
+                self.position += 1
+                if token in self.external_functions:
+                    signature = self.external_functions[token]
+                    if len(arguments) != 1 or signature["argument"] != "INT" or signature["result"] != "INT":
+                        raise NumlicCompilerError("E4008NC", f"'{token}' is not an INT-to-INT C function")
+                    result = self.next_temp()
+                    self.emit(f"{result} = call i64 @{token}(i64 {arguments[0]})")
+                    return result
+                if token == "ABS" and len(arguments) == 1:
+                    result = self.next_temp()
+                    self.emit(f"{result} = call i64 @nmc_int_abs(i64 {arguments[0]})")
+                    return result
+                if token in ("MIN", "MAX") and len(arguments) == 2:
+                    comparison = self.next_temp()
+                    result = self.next_temp()
+                    predicate = "slt" if token == "MIN" else "sgt"
+                    self.emit(f"{comparison} = icmp {predicate} i64 {arguments[0]}, {arguments[1]}")
+                    self.emit(f"{result} = select i1 {comparison}, i64 {arguments[0]}, i64 {arguments[1]}")
+                    return result
+                raise NumlicCompilerError(
+                    "E2009NC", f"Built-in '{token}' expects " +
+                    ("one integer argument" if token == "ABS" else "two integer arguments")
+                )
             owner = self.state_name
             variable = token
             if self.position + 1 < len(self.tokens) and self.tokens[self.position] == ".":
@@ -457,27 +797,59 @@ class IntegerExpression:
                 variable = self.tokens[self.position + 1]
                 self.position += 2
             var_type = self.state_variables.get(owner, {}).get(variable)
+            if owner == self.state_name and variable in self.local_variables:
+                var_type = self.local_variables[variable]
+                if var_type != "INT":
+                    raise NumlicCompilerError("E4008NC", f"Variable '{variable}' is not INT")
+                result = self.next_temp()
+                self.emit(f"{result} = load i64, i64* {local_slot(owner, variable)}")
+                return result
+            if var_type == "INT":
+                result = self.next_temp()
+                self.emit(f"{result} = load i64, i64* {global_name(owner, variable)}")
+                return result
+            if owner == self.state_name and variable in self.constants:
+                constant = self.constants[variable]
+                if constant["type"] == "INT":
+                    return constant["value"].replace("_", "")
+                raise NumlicCompilerError("E4008NC", f"Constant '{variable}' is not INT")
             if var_type is None:
                 raise NumlicCompilerError("E4010NC", f"Undefined variable '{owner}.{variable}'")
-            if var_type != "INT":
-                raise NumlicCompilerError("E4008NC", f"Variable '{owner}.{variable}' is not INT")
-            result = self.next_temp()
-            self.emit(f"{result} = load i64, i64* {global_name(owner, variable)}")
-            return result
+            raise NumlicCompilerError("E4008NC", f"Variable '{owner}.{variable}' is not INT")
 
         raise NumlicCompilerError("E4008NC", f"Unsupported integer expression token '{token}'")
 
 
 def collect_state_variables(states):
     assignments = {
-        state.name: [node for node in flatten(state) if node.kind == "NODE_MOD_STMT"]
+        state.name: [
+            node for node in flatten(state)
+            if node.kind in ("NODE_MOD_STMT", "NODE_TYPED_DECL")
+        ]
         for state in states
     }
     state_variables = {state.name: {} for state in states}
     for state in states:
         variables = state_variables[state.name]
+        declared = set()
         for node in assignments[state.name]:
-            if len(node.args) == 1 and node.args[0].startswith('"'):
+            if node.kind == "NODE_TYPED_DECL":
+                declared_type, literal = node.args
+                actual_type = literal_type(literal)
+                if declared_type != actual_type:
+                    raise NumlicCompilerError(
+                        "E4008NC", f"{declared_type} declaration for '{node.name}' has a {actual_type or 'invalid'} value",
+                        node.line
+                    )
+                if node.name in declared:
+                    raise NumlicCompilerError("E4008NC", f"Variable '{node.name}' is declared more than once", node.line)
+                if node.name in variables and variables[node.name] != declared_type:
+                    raise NumlicCompilerError("E4008NC", f"Variable '{node.name}' changes type", node.line)
+                variables[node.name] = declared_type
+                declared.add(node.name)
+            elif len(node.args) == 1 and node.args[0].startswith('"'):
+                if node.name in variables and variables[node.name] != "TEXT":
+                    raise NumlicCompilerError("E4008NC", f"Variable '{node.name}' changes type", node.line)
                 variables[node.name] = "TEXT"
             elif variable_reference(node.args, state.name) is None:
                 variables.setdefault(node.name, "INT")
@@ -488,6 +860,8 @@ def collect_state_variables(states):
         for state in states:
             variables = state_variables[state.name]
             for node in assignments[state.name]:
+                if node.kind == "NODE_TYPED_DECL":
+                    continue
                 reference = variable_reference(node.args, state.name)
                 if reference is None:
                     continue
@@ -500,12 +874,16 @@ def collect_state_variables(states):
     for state in states:
         variables = state_variables[state.name]
         for node in assignments[state.name]:
+            if node.kind == "NODE_TYPED_DECL":
+                continue
             if not node.args:
                 raise NumlicCompilerError("E2009NC", "MOD requires a value", node.line)
             if node.name not in variables:
                 variables[node.name] = "INT"
             if len(node.args) == 1 and node.args[0].startswith('"'):
                 inferred = "TEXT"
+            elif len(node.args) == 1 and literal_type(node.args[0]) is not None:
+                inferred = literal_type(node.args[0])
             elif (reference := variable_reference(node.args, state.name)) is not None:
                 owner, source = reference
                 inferred = state_variables.get(owner, {}).get(source, variables.get(source, "INT"))
@@ -520,6 +898,23 @@ def emit_llvm_ir(root):
     states = [node for node in root.children if node.kind == "NODE_STATE_DECL"]
     ids = {state.name: index + 1 for index, state in enumerate(states)}
     state_variables = collect_state_variables(states)
+    constants = collect_fixed_constants(states)
+    assets = load_asset_imports(root)
+    external_functions = {}
+    for node in root.children:
+        if node.kind == "NODE_C_FUNCTION":
+            if node.name in external_functions:
+                raise NumlicCompilerError("E3005NC", f"C function '{node.name}' is imported more than once", node.line)
+            external_functions[node.name] = {"argument": node.args[0], "result": node.args[1], "line": node.line}
+    external_libraries = list(dict.fromkeys(node.name for node in root.children if node.kind == "NODE_C_LIBRARY"))
+    for state_name, variables in state_variables.items():
+        for variable_name in variables:
+            if variable_name in constants:
+                raise NumlicCompilerError(
+                    "E3005NC", f"State variable '{variable_name}' conflicts with a FIX constant",
+                    constants[variable_name]["line"]
+                )
+    local_variables = collect_local_variables(states, state_variables, constants)
     string_pool = {}
 
     def intern_string(text):
@@ -529,10 +924,19 @@ def emit_llvm_ir(root):
 
     for state in states:
         for node in flatten(state):
-            if node.kind == "NODE_MOD_STMT" and node.args and node.args[0].startswith('"'):
-                intern_string(decode_string(node.args[0]))
-            elif node.kind == "NODE_SHOW_STMT" and len(node.args) == 1 and node.args[0].startswith('"'):
-                intern_string(decode_string(node.args[0]))
+            if node.kind in ("NODE_MOD_STMT", "NODE_SET_STMT", "NODE_SHOW_STMT", "NODE_SOCKET_STMT") and node.args:
+                value = node.args[-1] if node.kind in ("NODE_TYPED_DECL", "NODE_SOCKET_STMT") else node.args[0]
+                candidates = [value]
+                if node.kind == "NODE_SHOW_STMT":
+                    candidates = [argument for argument in node.args if argument.startswith('"')]
+                for candidate in candidates:
+                    if candidate.startswith('"'):
+                        intern_string(decode_string(candidate))
+            elif node.kind == "NODE_TYPED_DECL" and node.args[1].startswith('"'):
+                intern_string(decode_string(node.args[1]))
+    for constant in constants.values():
+        if constant["type"] == "TEXT":
+            intern_string(decode_string(constant["value"]))
 
     ir = [
         '; ModuleID = "numlic_v1_9_compiled"',
@@ -550,17 +954,77 @@ def emit_llvm_ir(root):
         'declare void @nmc_state_transition(i32, i32)',
         'declare void @nmc_show(i8*)',
         'declare void @nmc_show_i64(i64)',
+        'declare void @nmc_show_f64(double)',
+        'declare i8* @nmc_http_get(i8*)',
+        'declare void @nmc_http_free(i8*)',
+        'declare i8* @nmc_sha256_hex(i8*)',
+        'declare i64 @nmc_hash_equal(i8*, i8*)',
         'declare i64 @nmc_int_div_floor(i64, i64)',
         'declare i64 @nmc_int_rem(i64, i64)',
+        'declare i64 @nmc_int_abs(i64)',
         '',
     ]
+    for node in root.children:
+        if node.kind == "NODE_C_HEADER":
+            ir.append(f"; nmc-import-header: {json.dumps(decode_string(node.args[0]))}")
+    for library in external_libraries:
+        ir.append(f"; nmc-link-lib: {library}")
+    for name, signature in external_functions.items():
+        llvm_argument = {"INT": "i64", "FLOAT": "double", "ASSET": "i8*"}[signature["argument"]]
+        llvm_result = "i64" if signature["result"] == "INT" else "double"
+        ir.append(f"declare {llvm_result} @{name}({llvm_argument})")
+    if external_functions or external_libraries:
+        ir.append("")
 
     for state_name, variables in state_variables.items():
+        declarations = {
+            node.name: node.args[1]
+            for node in flatten(next(state for state in states if state.name == state_name))
+            if node.kind == "NODE_TYPED_DECL"
+        }
         for variable_name, var_type in variables.items():
             if var_type == "INT":
-                ir.append(f"{global_name(state_name, variable_name)} = internal global i64 0, align 8")
+                initializer = declarations.get(variable_name, "0").replace("_", "")
+                ir.append(f"{global_name(state_name, variable_name)} = internal global i64 {initializer}, align 8")
+            elif var_type == "FLOAT":
+                initializer = declarations.get(variable_name)
+                initializer = f"{float(initializer):.17e}" if initializer else "0.0"
+                ir.append(f"{global_name(state_name, variable_name)} = internal global double {initializer}, align 8")
             else:
-                ir.append(f"{global_name(state_name, variable_name)} = internal global i8* null, align 8")
+                initializer = declarations.get(variable_name)
+                if initializer and initializer.startswith('"'):
+                    text = decode_string(initializer)
+                    symbol = intern_string(text)
+                    byte_len = len(text.encode("utf-8")) + 1
+                    pointer = f"bitcast ([{byte_len} x i8]* {symbol} to i8*)"
+                else:
+                    pointer = "null"
+                ir.append(f"{global_name(state_name, variable_name)} = internal global i8* {pointer}, align 8")
+
+    for asset_name, data in assets.items():
+        asset_symbol = f"@nmc_asset_{asset_name}"
+        size_symbol = f"@nmc_asset_size_{asset_name}"
+        ir.append(
+            f"{asset_symbol} = constant [{len(data)} x i8] c\"{llvm_escape_bytes(data)}\", align 1"
+        )
+        ir.append(f"{size_symbol} = constant i64 {len(data)}, align 8")
+
+    for variable_name, constant in constants.items():
+        value = constant["value"]
+        if constant["type"] == "INT":
+            ir.append(f"{constant_name(variable_name)} = internal constant i64 {value.replace('_', '')}, align 8")
+        elif constant["type"] == "FLOAT":
+            llvm_value = f"{float(value):.17e}"
+            ir.append(f"{constant_name(variable_name)} = internal constant double {llvm_value}, align 8")
+        else:
+            text = decode_string(value)
+            symbol = intern_string(text)
+            byte_len = len(text.encode("utf-8")) + 1
+            ir.append(
+                f"{constant_name(variable_name)} = internal constant i8* "
+                f"bitcast ([{byte_len} x i8]* {symbol} to i8*), align 8"
+            )
+
     for text, symbol in string_pool.items():
         encoded = text.encode("utf-8")
         escaped = llvm_escape(text)
@@ -571,76 +1035,339 @@ def emit_llvm_ir(root):
     ir.append("")
 
     for state in states:
-        ir.append(f"define i32 @nmc_state_{state.name}(i32 %perm_mask) {{")
+        state_name = state.name
+        state_locals = local_variables[state_name]
+        ir.append(f"define i32 @nmc_state_{state_name}(i32 %perm_mask) {{")
         ir.append("entry:")
+        for variable_name, var_type in state_locals.items():
+            slot = local_slot(state_name, variable_name)
+            if var_type == "INT":
+                ir.append(f"  {slot} = alloca i64, align 8")
+                ir.append(f"  store i64 0, i64* {slot}, align 8")
+            elif var_type == "FLOAT":
+                ir.append(f"  {slot} = alloca double, align 8")
+                ir.append(f"  store double 0.0, double* {slot}, align 8")
+            else:
+                ir.append(f"  {slot} = alloca i8*, align 8")
+                ir.append(f"  store i8* null, i8** {slot}, align 8")
         ir.append("  %fence = call i64 @nmc_fence_enter(i8* null, i32 %perm_mask)")
         temp_counter = 0
+        label_counter = 0
 
         def next_temp():
             nonlocal temp_counter
             temp_counter += 1
             return f"%t{temp_counter}"
 
+        def next_label(prefix):
+            nonlocal label_counter
+            label_counter += 1
+            return f"{prefix}_{label_counter}"
+
         def emit(line):
             ir.append("  " + line)
 
-        transitioned = False
-        for node in flatten(state):
-            if node.kind == "NODE_MOD_STMT":
-                var_type = state_variables[state.name][node.name]
-                target = global_name(state.name, node.name)
-                if var_type == "TEXT":
-                    if len(node.args) == 1 and node.args[0].startswith('"'):
-                        text = decode_string(node.args[0])
-                        symbol = intern_string(text)
-                        byte_len = len(text.encode("utf-8")) + 1
-                        emit(f"store i8* bitcast ([{byte_len} x i8]* {symbol} to i8*), i8** {target}")
-                    elif (reference := variable_reference(node.args, state.name)) is not None:
+        def reference_type(owner, variable):
+            if owner == state_name and variable in state_locals:
+                return state_locals[variable]
+            if variable in state_variables.get(owner, {}):
+                return state_variables[owner][variable]
+            if owner == state_name and variable in constants:
+                return constants[variable]["type"]
+            return None
+
+        def reference_pointer(owner, variable, var_type):
+            if owner == state_name and variable in state_locals:
+                return local_slot(owner, variable)
+            if owner == state_name and variable in constants:
+                return constant_name(variable)
+            return global_name(owner, variable)
+
+        def load_reference(owner, variable, var_type):
+            llvm_type = {"INT": "i64", "FLOAT": "double", "TEXT": "i8*"}[var_type]
+            pointer_type = {"INT": "i64*", "FLOAT": "double*", "TEXT": "i8**"}[var_type]
+            result = next_temp()
+            emit(f"{result} = load {llvm_type}, {pointer_type} {reference_pointer(owner, variable, var_type)}")
+            return result
+
+        def make_integer_expression(tokens, line):
+            try:
+                return IntegerExpression(
+                    tokens, state_name, state_variables, emit, next_temp,
+                    state_locals, constants, external_functions, assets
+                ).generate()
+            except NumlicCompilerError as error:
+                if error.line == 1:
+                    error.line = line
+                raise
+
+        def text_value(tokens, line):
+            if len(tokens) == 3 and tokens[0] == "HASH" and tokens[1] == "SHA256" and tokens[2].startswith('"'):
+                text = decode_string(tokens[2])
+                symbol = intern_string(text)
+                byte_len = len(text.encode("utf-8")) + 1
+                pointer = next_temp()
+                emit(f"{pointer} = bitcast [{byte_len} x i8]* {symbol} to i8*")
+                result = next_temp()
+                emit(f"{result} = call i8* @nmc_sha256_hex(i8* {pointer})")
+                return result
+            if len(tokens) == 2 and tokens[0] == "SHA256" and tokens[1].startswith('"'):
+                text = decode_string(tokens[1])
+                symbol = intern_string(text)
+                byte_len = len(text.encode("utf-8")) + 1
+                pointer = next_temp()
+                emit(f"{pointer} = bitcast [{byte_len} x i8]* {symbol} to i8*")
+                result = next_temp()
+                emit(f"{result} = call i8* @nmc_sha256_hex(i8* {pointer})")
+                return result
+            if len(tokens) == 1 and tokens[0].startswith('"'):
+                text = decode_string(tokens[0])
+                symbol = intern_string(text)
+                byte_len = len(text.encode("utf-8")) + 1
+                result = next_temp()
+                emit(f"{result} = bitcast [{byte_len} x i8]* {symbol} to i8*")
+                return result
+            reference = variable_reference(tokens, state_name)
+            if reference is None:
+                raise NumlicCompilerError("E4008NC", "Expected a TEXT literal or variable", line)
+            owner, variable = reference
+            if reference_type(owner, variable) != "TEXT":
+                raise NumlicCompilerError("E4008NC", f"'{variable}' is not TEXT", line)
+            return load_reference(owner, variable, "TEXT")
+
+        def emit_set(node):
+            var_type = state_locals.get(node.name)
+            if var_type is None:
+                raise NumlicCompilerError("E4010NC", f"Undefined local variable '{node.name}'", node.line)
+            slot = local_slot(state_name, node.name)
+            if var_type == "INT":
+                value = make_integer_expression(node.args, node.line)
+                emit(f"store i64 {value}, i64* {slot}, align 8")
+            elif var_type == "TEXT":
+                value = text_value(node.args, node.line)
+                emit(f"store i8* {value}, i8** {slot}, align 8")
+            elif len(node.args) == 1 and literal_type(node.args[0]) == "FLOAT":
+                emit(f"store double {float(node.args[0]):.17e}, double* {slot}, align 8")
+            else:
+                reference = variable_reference(node.args, state_name)
+                if reference is None:
+                    raise NumlicCompilerError("E4008NC", f"Unsupported FLOAT value for '{node.name}'", node.line)
+                owner, variable = reference
+                if reference_type(owner, variable) != "FLOAT":
+                    raise NumlicCompilerError("E4008NC", f"'{variable}' is not FLOAT", node.line)
+                value = load_reference(owner, variable, "FLOAT")
+                emit(f"store double {value}, double* {slot}, align 8")
+
+        def emit_show(node):
+            if len(node.args) == 3 and node.args[0] == "HASH" and node.args[1] == "SHA256" and node.args[2].startswith('"'):
+                text = decode_string(node.args[2])
+                symbol = intern_string(text)
+                byte_len = len(text.encode("utf-8")) + 1
+                pointer = next_temp()
+                emit(f"{pointer} = bitcast [{byte_len} x i8]* {symbol} to i8*")
+                digest = next_temp()
+                emit(f"{digest} = call i8* @nmc_sha256_hex(i8* {pointer})")
+                emit(f"call void @nmc_show(i8* {digest})")
+                emit(f"call void @nmc_http_free(i8* {digest})")
+                return
+            if len(node.args) == 2 and node.args[0] == "SHA256" and node.args[1].startswith('"'):
+                text = decode_string(node.args[1])
+                symbol = intern_string(text)
+                byte_len = len(text.encode("utf-8")) + 1
+                pointer = next_temp()
+                emit(f"{pointer} = bitcast [{byte_len} x i8]* {symbol} to i8*")
+                digest = next_temp()
+                emit(f"{digest} = call i8* @nmc_sha256_hex(i8* {pointer})")
+                emit(f"call void @nmc_show(i8* {digest})")
+                emit(f"call void @nmc_http_free(i8* {digest})")
+                return
+            if len(node.args) == 1 and node.args[0].startswith('"'):
+                text = decode_string(node.args[0])
+                symbol = intern_string(text)
+                byte_len = len(text.encode("utf-8")) + 1
+                pointer = next_temp()
+                emit(f"{pointer} = bitcast [{byte_len} x i8]* {symbol} to i8*")
+                emit(f"call void @nmc_show(i8* {pointer})")
+                return
+            if (
+                len(node.args) == 4
+                and node.args[0] in external_functions
+                and node.args[1] == "("
+                and node.args[3] == ")"
+            ):
+                signature = external_functions[node.args[0]]
+                function_name = node.args[0]
+                if signature["argument"] == "INT":
+                    argument = make_integer_expression([node.args[2]], node.line)
+                    argument_type = "i64"
+                elif signature["argument"] == "ASSET":
+                    asset_name = node.args[2]
+                    if asset_name not in assets:
+                        raise NumlicCompilerError("E4010NC", f"Unknown asset '{asset_name}'", node.line)
+                    byte_length = len(assets[asset_name])
+                    argument = next_temp()
+                    emit(
+                        f"{argument} = getelementptr inbounds [{byte_length} x i8], "
+                        f"[{byte_length} x i8]* @nmc_asset_{asset_name}, i64 0, i64 0"
+                    )
+                    argument_type = "i8*"
+                else:
+                    token = node.args[2]
+                    if literal_type(token) == "FLOAT":
+                        argument = f"{float(token):.17e}"
+                    else:
+                        reference = variable_reference([token], state_name)
+                        if reference is None:
+                            raise NumlicCompilerError("E4008NC", f"Expected FLOAT argument for '{function_name}'", node.line)
                         owner, variable = reference
-                        if state_variables.get(owner, {}).get(variable) != "TEXT":
-                            raise NumlicCompilerError("E4008NC", f"Cannot assign non-TEXT value to '{node.name}'", node.line)
-                        value = next_temp()
-                        emit(f"{value} = load i8*, i8** {global_name(owner, variable)}")
-                        emit(f"store i8* {value}, i8** {target}")
-                    else:
-                        raise NumlicCompilerError("E4008NC", f"Unsupported TEXT value for '{node.name}'", node.line)
+                        source_type = reference_type(owner, variable)
+                        if source_type == "FLOAT":
+                            argument = load_reference(owner, variable, "FLOAT")
+                        elif source_type == "INT":
+                            integer = load_reference(owner, variable, "INT")
+                            argument = next_temp()
+                            emit(f"{argument} = sitofp i64 {integer} to double")
+                        else:
+                            raise NumlicCompilerError("E4008NC", f"Expected numeric argument for '{function_name}'", node.line)
+                    argument_type = "double"
+                result = next_temp()
+                return_type = "i64" if signature["result"] == "INT" else "double"
+                emit(f"{result} = call {return_type} @{function_name}({argument_type} {argument})")
+                if signature["result"] == "INT":
+                    emit(f"call void @nmc_show_i64(i64 {result})")
                 else:
-                    expression = IntegerExpression(node.args, state.name, state_variables, emit, next_temp)
-                    value = expression.generate()
-                    emit(f"store i64 {value}, i64* {target}")
-            if node.kind == "NODE_SHOW_STMT":
-                if len(node.args) == 1 and node.args[0].startswith('"'):
-                    text = decode_string(node.args[0])
-                    symbol = intern_string(text)
-                    byte_len = len(text.encode("utf-8")) + 1
-                    pointer = next_temp()
-                    emit(f"{pointer} = bitcast [{byte_len} x i8]* {symbol} to i8*")
-                    emit(f"call void @nmc_show(i8* {pointer})")
-                elif (reference := variable_reference(node.args, state.name)) is not None:
-                    owner, variable = reference
-                    var_type = state_variables.get(owner, {}).get(variable)
-                    if var_type is None:
-                        raise NumlicCompilerError("E4010NC", f"Undefined variable '{owner}.{variable}'", node.line)
-                    pointer = next_temp()
-                    if var_type == "TEXT":
-                        emit(f"{pointer} = load i8*, i8** {global_name(owner, variable)}")
-                        emit(f"call void @nmc_show(i8* {pointer})")
-                    else:
-                        emit(f"{pointer} = load i64, i64* {global_name(owner, variable)}")
-                        emit(f"call void @nmc_show_i64(i64 {pointer})")
+                    emit(f"call void @nmc_show_f64(double {result})")
+                return
+            reference = variable_reference(node.args, state_name)
+            if reference is not None:
+                owner, variable = reference
+                var_type = reference_type(owner, variable)
+                if var_type is None:
+                    raise NumlicCompilerError("E4010NC", f"Undefined variable or FIX '{variable}'", node.line)
+                value = load_reference(owner, variable, var_type)
+                if var_type == "TEXT":
+                    emit(f"call void @nmc_show(i8* {value})")
+                elif var_type == "FLOAT":
+                    emit(f"call void @nmc_show_f64(double {value})")
                 else:
-                    expression = IntegerExpression(node.args, state.name, state_variables, emit, next_temp)
-                    value = expression.generate()
                     emit(f"call void @nmc_show_i64(i64 {value})")
-            elif node.kind == "NODE_TRANS_STMT" and node.name in ids:
-                ir.append(f"  call void @nmc_state_transition(i32 {ids[state.name]}, i32 {ids[node.name]})")
-                ir.append("  call void @nmc_fence_exit(i64 %fence)")
-                ir.append(f"  ret i32 {ids[node.name]}")
-                transitioned = True
-                break
+                return
+            if len(node.args) == 1 and literal_type(node.args[0]) == "FLOAT":
+                emit(f"call void @nmc_show_f64(double {float(node.args[0]):.17e})")
+                return
+            value = make_integer_expression(node.args, node.line)
+            emit(f"call void @nmc_show_i64(i64 {value})")
+
+        def case_value(arm):
+            values = arm.args
+            negative = len(values) == 2 and values[0] == "-"
+            if negative:
+                literal = values[1]
+                sign = -1
+            elif len(values) == 1:
+                literal = values[0]
+                sign = 1
+            else:
+                raise NumlicCompilerError("E2009NC", "CASE requires one integer value", arm.line)
+            if re.fullmatch(r"\d[\d_]*", literal):
+                value = sign * int(literal.replace("_", ""))
+            elif sign == 1 and literal in constants and constants[literal]["type"] == "INT":
+                value = int(constants[literal]["value"].replace("_", ""))
+            else:
+                raise NumlicCompilerError("E4008NC", "CASE value must be an INT literal or FIX constant", arm.line)
+            if value < -(2**63) or value > 2**63 - 1:
+                raise NumlicCompilerError("E4008NC", "CASE value is outside the INT range", arm.line)
+            return value
+
+        def emit_nodes(nodes):
+            for node in nodes:
+                if node.kind in ("NODE_FENCE_BLOCK", "NODE_SEC_BLOCK", "NODE_FIELD_BLOCK"):
+                    if emit_nodes(node.children):
+                        return True
+                elif node.kind == "NODE_FIX_STMT":
+                    continue
+                elif node.kind == "NODE_SET_STMT":
+                    emit_set(node)
+                elif node.kind == "NODE_MOD_STMT":
+                    var_type = state_variables[state_name][node.name]
+                    target = global_name(state_name, node.name)
+                    if var_type == "TEXT":
+                        value = text_value(node.args, node.line)
+                        emit(f"store i8* {value}, i8** {target}")
+                    elif var_type == "FLOAT":
+                        if len(node.args) == 1 and literal_type(node.args[0]) == "FLOAT":
+                            value = f"{float(node.args[0]):.17e}"
+                        else:
+                            reference = variable_reference(node.args, state_name)
+                            if reference is None:
+                                raise NumlicCompilerError("E4008NC", f"Unsupported FLOAT value for '{node.name}'", node.line)
+                            owner, variable = reference
+                            if reference_type(owner, variable) != "FLOAT":
+                                raise NumlicCompilerError("E4008NC", f"'{variable}' is not FLOAT", node.line)
+                            value = load_reference(owner, variable, "FLOAT")
+                        emit(f"store double {value}, double* {target}")
+                    else:
+                        value = make_integer_expression(node.args, node.line)
+                        emit(f"store i64 {value}, i64* {target}")
+                elif node.kind == "NODE_SHOW_STMT":
+                    emit_show(node)
+                elif node.kind == "NODE_TYPED_DECL":
+                    continue
+                elif node.kind == "NODE_SOCKET_STMT":
+                    url = decode_string(node.args[0])
+                    symbol = intern_string(url)
+                    byte_len = len(url.encode("utf-8")) + 1
+                    pointer = next_temp()
+                    response = next_temp()
+                    emit(f"{pointer} = bitcast [{byte_len} x i8]* {symbol} to i8*")
+                    emit(f"{response} = call i8* @nmc_http_get(i8* {pointer})")
+                    emit(f"call void @nmc_show(i8* {response})")
+                    emit(f"call void @nmc_http_free(i8* {response})")
+                elif node.kind == "NODE_SWITCH_STMT":
+                    arms = [child for child in node.children if child.kind in ("NODE_CASE_ARM", "NODE_DEFAULT_ARM")]
+                    cases = [(arm, case_value(arm)) for arm in arms if arm.kind == "NODE_CASE_ARM"]
+                    if not cases:
+                        raise NumlicCompilerError("E2009NC", "SWITCH requires at least one CASE", node.line)
+                    values = [value for _, value in cases]
+                    if len(values) != len(set(values)):
+                        raise NumlicCompilerError("E2009NC", "Duplicate CASE value in SWITCH", node.line)
+                    default_arm = next((arm for arm in arms if arm.kind == "NODE_DEFAULT_ARM"), None)
+                    end_label = next_label("switch_end")
+                    default_label = next_label("switch_default") if default_arm else end_label
+                    case_labels = [(arm, value, next_label("switch_case")) for arm, value in cases]
+                    switch_value = make_integer_expression(node.args, node.line)
+                    emit(f"switch i64 {switch_value}, label %{default_label} [")
+                    for _, value, label in case_labels:
+                        emit(f"i64 {value}, label %{label}")
+                    emit("]")
+                    all_terminate = default_arm is not None
+                    for arm, _, label in case_labels:
+                        ir.append(f"{label}:")
+                        terminated = emit_nodes(arm.children)
+                        if not terminated:
+                            emit(f"br label %{end_label}")
+                        else:
+                            all_terminate = all_terminate and terminated
+                    if default_arm is not None:
+                        ir.append(f"{default_label}:")
+                        terminated = emit_nodes(default_arm.children)
+                        all_terminate = all_terminate and terminated
+                        if not terminated:
+                            emit(f"br label %{end_label}")
+                    if all_terminate:
+                        return True
+                    ir.append(f"{end_label}:")
+                elif node.kind == "NODE_TRANS_STMT" and node.name in ids:
+                    emit(f"call void @nmc_state_transition(i32 {ids[state_name]}, i32 {ids[node.name]})")
+                    emit("call void @nmc_fence_exit(i64 %fence)")
+                    emit(f"ret i32 {ids[node.name]}")
+                    return True
+            return False
+
+        transitioned = emit_nodes(state.children)
         if not transitioned:
-            ir.append("  call void @nmc_fence_exit(i64 %fence)")
-            ir.append("  ret i32 0")
+            emit("call void @nmc_fence_exit(i64 %fence)")
+            emit("ret i32 0")
         ir.append("}")
         ir.append("")
 
@@ -695,7 +1422,7 @@ ROOT STATE Boot {
         FIELD Run
           MOD x TO x + 1
           SHOW x
-          SOCKET "127.0.0.1"
+          SOCKET GET "https://example.com"
           EQU "2*x + 4 = 10"
           FISH "state:Boot"
           TRANS Boot TO Halt
@@ -726,6 +1453,44 @@ STATE Halt {
     assert "ret i32 2" in ir
     assert "switch i32 %current_state" in ir
     assert "call i32 @nmc_state_Halt" in ir
+    assert "call i8* @nmc_http_get" in ir
+
+    builtins = '''
+ROOT STATE Builtins {
+  INT count TO 5
+  FLOAT ratio TO 3.25
+  TEXT label TO "ready"
+  FIX Pi TO 3.14159
+  SET answer TO -7 \\ 3
+  !FENCE
+    SEC BuiltinOps rwt
+      FIELD Run
+        SWITCH count
+          CASE 4
+            SHOW "wrong"
+          CASE 5
+            SHOW ABS(-7) + MIN(3, 4) * MAX(1, 2)
+          DEFAULT
+            SHOW "default"
+        END
+        SHOW answer
+        SHOW ratio
+        SHOW Pi
+        SHOW label
+      N!!
+    N!!
+  N!!
+}
+'''
+    parser = Parser("builtins.nmc", lex(builtins, "builtins.nmc"))
+    builtins_ast = parser.parse()
+    assert not parser.diagnostics, parser.diagnostics
+    builtins_ir = emit_llvm_ir(builtins_ast)
+    assert "switch i64 %t" in builtins_ir
+    assert "call i64 @nmc_int_div_floor" in builtins_ir
+    assert "call i64 @nmc_int_abs" in builtins_ir
+    assert "@nmc.fix.Pi = internal constant double" in builtins_ir
+    assert "@nmc.var.Builtins.ratio = internal global double 3.25000000000000000e+00" in builtins_ir
 
     readonly = '''
 ROOT STATE ReadOnly {

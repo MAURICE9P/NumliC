@@ -1,0 +1,7 @@
+IMPORT ASSET "../assets/numlic-logo.jpg" AS NumlicLogo
+IMPORT C FUNCTION first_byte ASSET RETURNS INT
+
+ROOT STATE Assets {
+    SHOW ASSET_SIZE(NumlicLogo)
+    SHOW first_byte(NumlicLogo)
+}
